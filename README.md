@@ -8,7 +8,7 @@ The Zeekr Home Assistant integration requires several secret values that are emb
 
 This tool automates the entire extraction process. It decompiles the DEX bytecode to find Java-level secrets and analyzes the native ARM64 libraries to recover the HMAC keys (OLLVM deobfuscation on app <= 1.5.5, plaintext table resolution on app >= 1.5.7).
 
-> **Newer apps need version-specific handling.** On `com.zeekr.global` 1.6.0, the extractor recovers HMAC + RSA + prod secret; VIN key/IV need runtime extraction or the previously reported global 1.5.5 workaround — see [VIN key/IV](#vin-keyiv-on-app--157). On EU `com.zeekr.overseas` 3.0.6, **prod secret also needs runtime extraction**, and the global 1.5.5 VIN workaround fails — see [App 3.x](#app-3x-eu-7x). These findings do not establish behavior for every newer build.
+> **Newer apps need version-specific handling.** On `com.zeekr.global` 1.6.0, the extractor recovers HMAC + RSA + prod secret; VIN key/IV need runtime extraction or the previously reported global 1.5.5 workaround — see [VIN key/IV](#vin-keyiv-on-app--157). On EU `com.zeekr.overseas` 3.0.6, **prod secret also needs runtime extraction**, and the global 1.5.5 VIN workaround fails — see [App 3.x](#app-3x-eu-7x). On 1.6.8 (and EU 3.1.2, whose `libenv.so` is identical) the HMAC keys are LCG-generated and recovered by emulating the library — see [How It Works](#how-it-works). These findings do not establish behavior for every newer build.
 
 ## Extracted Secrets
 
@@ -30,8 +30,10 @@ This tool automates the entire extraction process. It decompiles the DEX bytecod
 ### Python Dependencies
 
 ```bash
-pip install capstone pyelftools
+pip install capstone pyelftools unicorn
 ```
+
+`unicorn` (CPU emulator) is only needed for the app >= 1.6.8 LCG key layout; the other two cover everything up to 1.6.0.
 
 ## Usage
 
@@ -173,9 +175,10 @@ The extractor uses these techniques to find the secrets:
    - 32-character hex strings with ULEB128 length prefix (prod secret)
    - 16-character hex string pairs in DEX files containing `AES/CBC/PKCS5Padding` (VIN key and IV, app <= 1.5.5 only)
 
-2. **HMAC keys from `libenv.so`** — two storage generations are supported:
+2. **HMAC keys from `libenv.so`** — three storage generations are supported:
    - **App <= 1.5.5 (OLLVM deobfuscation):** the keys are stored in `libenv.so` protected with [OLLVM](https://github.com/nickcano/OLLVM) string encryption. The script disassembles `.text` with [Capstone](https://www.capstone-engine.org/), finds the XOR decryption function by scanning for dense `EOR` regions, applies the XOR operations in-place, and maps the decrypted strings to regions via the ELF relocation table.
    - **App >= 1.5.7 (plaintext table resolution):** Zeekr dropped the OLLVM layer; `libenv.so` now keeps the keys as plaintext `.rodata` strings referenced by pointer tables in `.data.rel.ro`. The JNI wrappers (`getNativeApplicationId` / `getNativeSecret` / `getNativeHost`) dispatch through a 15-row (environment) x 4-column (stage: dev/test/uat/prod) jump table. The script disassembles these helpers, resolves the pointer tables through ELF relocations, labels each row using the gateway hostnames from `getNativeHost`, and picks the production column of the row matching your `--region`.
+   - **App >= 1.6.8 (LCG-generated keys):** a third generation. `libenv.so` no longer exports the `Java_com_zeekr_env_ServerUtils_*` symbols (the natives are registered dynamically from `JNI_OnLoad` via `RegisterNatives`), and the keys exist nowhere as strings — plaintext *or* OLLVM-encrypted. Each environment row is instead the seed of a 64-bit linear congruential generator (`state = state × 0x5851f42d4c957f2d + 0x14057b7ef767814f`, character = `(state >> 33) & 0xff`), and the strings materialize only while `getNativeSign` computes a signature (`getNativeSecret` on its own returns an empty string). The script therefore **emulates the library with [Unicorn](https://www.unicorn-engine.org/)**: it resolves the native function addresses through the `RegisterNatives` table, finds the environment-index global by probing, and captures the generated access/secret strings per environment row. The full per-env table is printed and saved as `hmac_rows_by_env` in the JSON; `--region SEA` selects the validated env-4 row, other regions are not auto-mapped — pick from the table. EU `com.zeekr.overseas` 3.1.2 ships a byte-identical `libenv.so`, so the same path applies there.
 
 ## VIN key/IV on app >= 1.5.7
 
@@ -253,7 +256,9 @@ https://github.com/mescon/zeekr-7x-home-assistant
 | Zeekr EU (com.zeekr.overseas) | 2.9.9 | All 6 secrets extracted successfully (use `--region EU`) |
 | Zeekr EU (com.zeekr.overseas) | 3.0.3 | Contributor reported all 6 extracted successfully and tested on the EU gateway (use `--region EU`) |
 | Zeekr (com.zeekr.global) | 1.6.0 | 4 of 6 (HMAC + RSA + prod_secret). VIN key/IV: use v1.5.5 APK or Frida — see above |
+| Zeekr (com.zeekr.global) | 1.6.8 | 4 of 6 (HMAC via LCG emulation + RSA + prod_secret). VIN key/IV: use v1.5.5 APK or Frida — see above. The 1.5.3/SEA HMAC pair is reproduced byte-for-byte |
 | Zeekr EU (com.zeekr.overseas) | 3.0.6 | HMAC + RSA static; **`prod_secret` + VIN key/IV are runtime-only** (iWall) — see [App 3.x](#app-3x-eu-7x) |
+| Zeekr EU (com.zeekr.overseas) | 3.1.2 | `libenv.so` byte-identical to global 1.6.8 → HMAC via LCG emulation; **`prod_secret` + VIN key/IV runtime-only** (iWall) |
 
 > **Note:** The `prod_secret` changed between global v1.5.3 and v1.5.5. Prefer secrets from the same app version you are running. The historical global 1.5.5 VIN workaround is market/build-specific and fails on EU 3.0.6.
 
@@ -265,7 +270,7 @@ If you have tested with a different version, please open an issue or PR to updat
 
 ## Troubleshooting
 
-**"HMAC Access Key: NOT FOUND"** — On app >= 1.5.7 the script prints the available environment rows with their production gateway hosts; pick the row matching your market and check your `--region` flag. On older apps it prints OLLVM candidate values instead. If the layout changed again in a newer APK, please open an issue.
+**"HMAC Access Key: NOT FOUND"** — On app >= 1.5.7 the script prints the available environment rows with their production gateway hosts; pick the row matching your market and check your `--region` flag. On older apps it prints OLLVM candidate values instead. On app >= 1.6.8 the keys are LCG-generated and the script emulates `libenv.so` with Unicorn — if you see *"unicorn is required"*, run `pip install unicorn`. If the layout changed again in a newer APK, please open an issue.
 
 **"VIN Key/IV: NOT FOUND" on app >= 1.5.7** — Expected: these moved behind iWall ECIES and cannot be extracted statically. See [VIN key/IV on app >= 1.5.7](#vin-keyiv-on-app--157).
 
@@ -288,3 +293,4 @@ MIT License. See [LICENSE](LICENSE) for details.
 - [Fryyyyy](https://github.com/Fryyyyy) for the [Zeekr Home Assistant integration](https://github.com/Fryyyyy/zeekr_homeassistant) and [Zeekr EV API](https://github.com/Fryyyyy/zeekr_ev_api) library
 - [Capstone](https://www.capstone-engine.org/) for the disassembly framework
 - [pyelftools](https://github.com/eliben/pyelftools) for ELF parsing
+- [Unicorn](https://www.unicorn-engine.org/) for emulating the app >= 1.6.8 `libenv.so`

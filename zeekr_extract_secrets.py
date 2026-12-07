@@ -479,6 +479,292 @@ class NativeLibAnalyzer(ElfHelper):
 
 
 # ============================================================================
+# LCG-generated keys (app >= 1.6.8: libenv.so generates keys at runtime)
+# ============================================================================
+
+class LCGTableResolver(ElfHelper):
+    """Resolve the LCG-generated HMAC keys in libenv.so (app >= 1.6.8).
+
+    Neither of the two previous layouts applies here: libenv.so no longer
+    exports Java_com_zeekr_env_ServerUtils_* symbols (the natives are
+    registered dynamically from JNI_OnLoad via RegisterNatives), and the
+    keys exist nowhere as strings — plaintext or OLLVM-encrypted. Each
+    environment row is instead the seed of a 64-bit linear congruential
+    generator:
+
+        state = (state * MULT + INC) mod 2**64
+        char  = (state >> 33) & 0xff
+
+    The generated strings materialize only while getNativeSign computes a
+    signature (getNativeSecret on its own returns an empty string). This
+    resolver therefore emulates the library with Unicorn: it selects rows
+    through the environment global and captures the generated strings from
+    the mocked JNI calls and stack.
+    """
+
+    MULT = 0x5851F42D4C957F2D
+    INC = 0x14057B7EF767814F
+
+    # Fixed addresses used inside the emulated process
+    _TRAMP = 0x120000   # JNI trampoline; every vtable slot points here
+    _ENVJ = 0x100000    # fake JNIEnv
+    _FUNCS = 0x110000   # fake JNINativeInterface
+    _STACK = 0x200000
+    _STUBS = 0x140000   # libc stubs
+    _HEAP = 0x300000
+
+    @staticmethod
+    def looks_like_lcg_format(so_path: str) -> bool:
+        """Third-generation libenv.so: dynamic JNI registration, no plaintext keys."""
+        data = open(so_path, "rb").read()
+        if b"getNativeApplicationId" in data:   # plaintext-table generation (>= 1.5.7)
+            return False
+        elf = ELFFile(open(so_path, "rb"))
+        dyn = elf.get_section_by_name(".dynsym")
+        if dyn is None:
+            return False
+        names = [s.name for s in dyn.iter_symbols() if s.name]
+        return "JNI_OnLoad" in names and not any(n.startswith("Java_") for n in names)
+
+    # -- emulation plumbing -------------------------------------------------
+
+    def _elf2(self):
+        """ElfHelper closes its parse-time stream; reopen for section lookups."""
+        return ELFFile(open(self.so_path, "rb"))
+
+    def _unicorn(self):
+        try:
+            from unicorn import Uc, UC_ARCH_ARM64, UC_HOOK_CODE, UC_MODE_ARM
+            from unicorn.arm64_const import (
+                UC_ARM64_REG_LR, UC_ARM64_REG_PC, UC_ARM64_REG_SP, UC_ARM64_REG_X0,
+            )
+            return {
+                "Uc": Uc, "ARCH": UC_ARCH_ARM64, "HOOK": UC_HOOK_CODE, "MODE": UC_MODE_ARM,
+                "LR": UC_ARM64_REG_LR, "PC": UC_ARM64_REG_PC,
+                "SP": UC_ARM64_REG_SP, "X0": UC_ARM64_REG_X0,
+            }
+        except ImportError:
+            raise RuntimeError(
+                "unicorn is required for the LCG layout: pip install unicorn"
+            )
+
+    def _new_emu(self) -> dict:
+        """Create a fresh emulated process image of libenv.so."""
+        uc = self._unicorn()
+        Uc = uc["Uc"]
+        hi = (max(v + max(f, m) for v, _o, f, m in self.segments) + 0xFFF) & ~0xFFF
+        mu = Uc(uc["ARCH"], uc["MODE"])
+        mu.mem_map(0, hi)
+        mu.mem_map(self._HEAP, 0x100000)
+        for seg_v, seg_o, seg_f, _m in self.segments:
+            mu.mem_write(seg_v, self.data[seg_o:seg_o + seg_f])
+        # fake JNI: every vtable slot jumps to a trampoline recording its char* arg
+        mu.mem_map(self._ENVJ, 0x20000)
+        mu.mem_write(self._ENVJ, struct.pack("<Q", self._FUNCS))
+        for slot in range(0, 0x600, 8):
+            mu.mem_write(self._FUNCS + slot, struct.pack("<Q", self._TRAMP))
+        mu.mem_map(self._TRAMP, 0x1000)
+        mu.mem_write(self._TRAMP, struct.pack("<I", 0xD65F03C0))  # ret
+        mu.mem_map(self._STACK, 0x40000)
+        # libc stubs with real behaviour for the handful the library uses
+        dyn = self._elf2().get_section_by_name(".dynsym")
+        stubs, i = {}, 0
+        for sym in dyn.iter_symbols():
+            if sym.name and sym["st_shndx"] == "SHN_UNDEF":
+                stubs[self._STUBS + i * 16] = sym.name
+                i += 1
+        stub_size = max(0x1000, i * 16)
+        mu.mem_map(self._STUBS, stub_size)
+        mu.mem_write(self._STUBS, struct.pack("<I", 0xD65F03C0) * (stub_size // 4))
+        stub_of_name = {name: addr for addr, name in stubs.items()}
+        # relocations: defined syms -> real address, undefined -> stub, else addend
+        for section in self._elf2().iter_sections():
+            if section.header.sh_type in ("SHT_RELA", "SHT_REL"):
+                for rel in section.iter_relocations():
+                    off = rel["r_offset"]
+                    symidx = rel["r_info_sym"]
+                    if symidx:
+                        sym = dyn.get_symbol(symidx)
+                        if sym is not None:
+                            if sym["st_shndx"] != "SHN_UNDEF":
+                                mu.mem_write(off, struct.pack("<Q", sym["st_value"]))
+                                continue
+                            addr = stub_of_name.get(sym.name)
+                            if addr is not None:
+                                mu.mem_write(off, struct.pack("<Q", addr))
+                                continue
+                    mu.mem_write(off, struct.pack("<Q", rel.entry.get("r_addend", 0)))
+        return {"mu": mu, "uc": uc, "stubs": stubs, "heap_top": self._HEAP + 0x10000}
+
+    def _call(self, emu: dict, fn: int, args=()) -> list:
+        """Run fn(JNIEnv, *args) in the emulated image; return JNI string args."""
+        uc, mu = emu["uc"], emu["mu"]
+        tramp = []
+
+        def code_hook(mu_, addr, size, user):
+            # a previous hook may have already handled this instruction
+            # (stubs rewrite PC); reprocessing would feed results back as inputs
+            if mu_.reg_read(uc["PC"]) != addr:
+                return
+            if addr == self._TRAMP:
+                x1 = mu_.reg_read(uc["X0"] + 1)
+                try:
+                    tramp.append(
+                        bytes(mu_.mem_read(x1, 80)).split(b"\0")[0].decode(errors="replace")
+                    )
+                except Exception:
+                    tramp.append("")
+                return
+            name = emu["stubs"].get(addr)
+            if name is None:
+                return
+            lr = mu_.reg_read(uc["LR"])
+            if name in ("memcpy", "__memcpy_chk", "memmove"):
+                x0, x1, n = (mu_.reg_read(uc["X0"] + k) for k in range(3))
+                if n < 0x10000:
+                    mu_.mem_write(x0, bytes(mu_.mem_read(x1, n)))
+            elif name == "strlen":
+                x0 = mu_.reg_read(uc["X0"])
+                try:
+                    ln = bytes(mu_.mem_read(x0, 4096)).index(0)
+                except Exception:
+                    ln = 0
+                mu_.reg_write(uc["X0"], ln)
+            elif name == "memset":
+                x0, c, n = (mu_.reg_read(uc["X0"] + k) for k in range(3))
+                if n < 0x10000:
+                    mu_.mem_write(x0, bytes([c & 0xFF]) * n)
+            elif name in ("malloc", "realloc"):
+                n = mu_.reg_read(uc["X0"] if name == "malloc" else uc["X0"] + 1)
+                n = max(16, (n + 15) & ~15)
+                p = emu["heap_top"]
+                emu["heap_top"] += n
+                mu_.reg_write(uc["X0"], p)
+            else:
+                mu_.reg_write(uc["X0"], 0)
+            mu_.reg_write(uc["PC"], lr)
+
+        mu.hook_add(uc["HOOK"], code_hook)
+        mu.reg_write(uc["SP"], self._STACK + 0x30000)
+        mu.reg_write(uc["X0"], self._ENVJ)
+        for k, v in enumerate(args):
+            mu.reg_write(uc["X0"] + 1 + k, v)
+        from unicorn import UcError
+        try:
+            mu.emu_start(fn, 0, count=3_000_000)
+        except UcError:
+            pass
+        return [t for t in tramp if t]
+
+    # -- discovery ------------------------------------------------------------
+
+    def _jni_addrs(self) -> dict:
+        """Resolve ServerUtils native fn addresses via the RegisterNatives table."""
+        analyzer = NativeLibAnalyzer(self.so_path)
+        strings = analyzer.decrypt_strings()
+        name_to_va = {}
+        for va, s in strings.items():
+            name_to_va.setdefault(s, va)
+        want = {"upDateNativeEnvironment", "getNativeApplicationId",
+                "getNativeSecret", "getNativeHost", "getNativeSign"}
+        addrs = {}
+        for off, tgt in sorted(self.relocs.items()):
+            for w in want:
+                if name_to_va.get(w) == tgt:
+                    fn = self.relocs.get(off + 16)   # JNINativeMethod: name, sig, fn
+                    if fn:
+                        addrs[w] = fn
+                    break
+        return addrs
+
+    def _find_env_global(self, addrs: dict) -> int | None:
+        """Find the writable global the appid getter switches rows on."""
+        if len(self.segments) < 2:
+            return None
+        lo = self.segments[1][0]
+        hi = max(v + m for v, _o, _f, m in self.segments[1:])
+        text = self._elf2().get_section_by_name(".text")
+        md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+        md.detail = True
+        cands = set()
+        code = self.data[text.header.sh_offset: text.header.sh_offset + text.header.sh_size]
+        for ins in md.disasm(code, text.header.sh_addr):
+            if ins.mnemonic == "adr" and len(ins.operands) == 2 and ins.operands[1].type == 2:
+                t = ins.operands[1].imm
+                if lo <= t < hi:
+                    cands.add(t)
+        appid_fn = addrs.get("getNativeApplicationId")
+        if not appid_fn or not cands:
+            return None
+        # prefer globals that currently hold small ints (indices/flags), then
+        # keep the first candidate whose value actually selects rows: a row
+        # index must yield >= 3 distinct outputs for values 0..3, which
+        # flag-like globals (2 states) do not
+        def word_val(mu, addr):
+            try:
+                return int.from_bytes(bytes(mu.mem_read(addr, 4)), "little")
+            except Exception:
+                return 99
+        probe = self._new_emu()
+        ordered = sorted(cands, key=lambda a: (word_val(probe["mu"], a) > 64, a))
+
+        def distinct_outputs(t, values):
+            outs = set()
+            for val in values:
+                emu = self._new_emu()
+                emu["mu"].mem_write(t, struct.pack("<I", val))
+                outs.add(tuple(self._call(emu, appid_fn)[:1]))
+            return outs
+
+        for t in ordered:
+            if len(distinct_outputs(t, (0, 1, 2, 3))) >= 3:
+                return t
+        for t in ordered:
+            if len(distinct_outputs(t, (0, 1))) >= 2:
+                return t
+        return None
+
+    # -- public API -------------------------------------------------------------
+
+    def find_rows(self, env_count: int = 18) -> dict:
+        """Return {env_index: {access_key, secret_key, host}} for all env rows."""
+        addrs = self._jni_addrs()
+        appid_fn = addrs.get("getNativeApplicationId")
+        sign_fn = addrs.get("getNativeSign")
+        host_fn = addrs.get("getNativeHost")
+        if not appid_fn or not sign_fn:
+            return {}
+        env_global = self._find_env_global(addrs)
+        if env_global is None:
+            return {}
+        rows = {}
+        for env in range(env_count):
+            emu = self._new_emu()
+            emu["mu"].mem_write(env_global, struct.pack("<I", env))
+            appids = self._call(emu, appid_fn)
+            access = appids[0] if appids else None
+            # the secret string materializes while signing with this env selected
+            # (JNI: x1 = thiz, x2 = String — a dummy object is enough)
+            self._call(emu, sign_fn, args=(0, self._ENVJ))
+            blob = bytes(emu["mu"].mem_read(self._STACK, 0x40000))
+            secrets = sorted({
+                m.group().decode() for m in re.finditer(rb"[0-9a-z]{40}", blob)
+            })
+            host = None
+            if host_fn:
+                emu2 = self._new_emu()
+                emu2["mu"].mem_write(env_global, struct.pack("<I", env))
+                hosts = self._call(emu2, host_fn)
+                host = hosts[0] if hosts else None
+            rows[str(env)] = {
+                "access_key": access,
+                "secret_key": secrets[0] if secrets else None,
+                "host": host,
+            }
+        return rows
+
+
+# ============================================================================
 # DEX Secret Extraction
 # ============================================================================
 
@@ -747,6 +1033,34 @@ def extract_secrets(base_apk: str, arm64_apk: str = None, region: str = "EM"):
                     for stage, hosts in sorted(grid.items()):
                         prod = hosts[PROD_STAGE_INDEX] if len(hosts) > PROD_STAGE_INDEX else hosts
                         print(f"        stage {stage}: {prod}")
+        elif LCGTableResolver.looks_like_lcg_format(libenv_path):
+            print("      Detected LCG-generated key layout (app >= 1.6.8)")
+            print("      Emulating libenv.so with Unicorn...")
+            try:
+                rows = LCGTableResolver(libenv_path).find_rows()
+            except RuntimeError as e:
+                print(f"      [!!] {e}")
+                rows = {}
+            complete = {
+                e: r for e, r in rows.items()
+                if r.get("access_key") and r.get("secret_key")
+            }
+            if complete:
+                secrets["hmac_rows_by_env"] = rows
+                # The SEA row (env 4) was validated against the 1.5.3 table;
+                # other regions are not auto-mapped - pick from the table below.
+                sel = "4" if (region == "SEA" and "4" in complete) else min(complete)
+                secrets["hmac_access_key"] = complete[sel]["access_key"]
+                secrets["hmac_secret_key"] = complete[sel]["secret_key"]
+                print(f"      [OK] HMAC Access Key: {complete[sel]['access_key']} (env {sel})")
+                print(f"      [OK] HMAC Secret Key: {complete[sel]['secret_key']} (env {sel})")
+                print(f"      Full per-env table ({len(complete)} complete rows):")
+                for e in sorted(complete, key=int):
+                    r = complete[e]
+                    print(f"        env {e:>2}: {r['access_key']}  {r['secret_key']}")
+            else:
+                print("      [!!] HMAC keys: no complete env row could be emulated.")
+                print("           Install unicorn and retry, or use Frida (see README).")
         else:
             print("      Detected legacy OLLVM layout (app <= 1.5.5)")
             print("      Disassembling and decrypting libenv.so...")
@@ -788,7 +1102,7 @@ def extract_secrets(base_apk: str, arm64_apk: str = None, region: str = "EM"):
 
     all_found = True
     for key, value in secrets.items():
-        if key == "prod_secret_candidates":
+        if key in ("prod_secret_candidates", "hmac_rows_by_env"):
             continue
         status = "[OK]" if value else "[MISSING]"
         if value:
